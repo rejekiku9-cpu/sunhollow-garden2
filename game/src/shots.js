@@ -1,79 +1,165 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// shots.js — the four screenshot scenes behind ?shot=start|plant|grow|evening.
+// Each scene is staged by playing the real rules forward with real action calls:
+// the same useTool/advanceDay/sellHarvest the player uses, never a painted fake.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { CAN_MAX, TOOL_HOE, TOOL_SEED, TOOL_WATER, TOOL_HAND, plotCenter } from './config.js';
+import { advanceDay, buySeeds, sellHarvest, setTool, useTool } from './world.js';
+import { SPOTS } from './hud.js';
+import { burst, updateParticles } from './particles.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function topUp(world) {
+  if (world.can <= 0) world.can = CAN_MAX;
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
+function sow(world, index, cropId) {
+  useTool(world, index, TOOL_HOE);
+  if (!world.inv.seeds[cropId]) buySeeds(world, cropId);
+  return useTool(world, index, TOOL_SEED, cropId);
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+function soak(world, index) {
+  topUp(world);
+  return useTool(world, index, TOOL_WATER);
+}
+
+function tend(world) {
+  for (const plot of world.plots) {
+    if (plot.weed) useTool(world, plot.i, TOOL_HOE);
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+}
+
+function soakAll(world) {
+  for (const plot of world.plots) {
+    if (plot.tilled) soak(world, plot.i);
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+}
+
+function settle(game) {
+  // Give the burst a little time so the screenshot catches drops in flight.
+  for (let k = 0; k < 9; k++) updateParticles(game.parts, 0.028);
+}
+
+function sparkle(game, index, kind) {
+  const p = plotCenter(index);
+  burst(game.parts, p.x, p.y, kind);
+}
+
+export function stageShot(game, world, name, seed = 1) {
+  const scene = String(name || 'start');
+  game.sceneTime = 0.42;
+  game.pointer.x = -1;
+  game.pointer.y = -1;
+  game.hover = -1;
+  world.seed = (Number(seed) >>> 0) || world.seed;
+
+  if (scene === 'start') {
+    game.sceneTime = 0.4;
+    world.hint = 'Till a grassy bed with the hoe (1), then sow a seed (2).';
+    return scene;
+  }
+
+  if (scene === 'plant') {
+    world.inv.coins = 240;
+    const plan = ['dewgrain', 'dewgrain', 'cloudberry', 'emberbell', 'sunspice', 'rainpetal', 'frostleaf', 'goldroot'];
+    for (let i = 0; i < plan.length; i++) {
+      sow(world, i, plan[i]);
+      soak(world, i);
+    }
+    advanceDay(world);
+    soakAll(world);
+    world.log = [
+      'Dewgrain has bloomed — take the hand (4) to it.',
+      'Eight beds sown on a spring morning.',
+      'Soaked the beds; the can holds four charges.',
+    ];
+    world.hint = 'Dewgrain came up in a night. Keep the beds wet and the rest will follow.';
+    setTool(world, TOOL_SEED);
+    game.sceneTime = 0.4;
+    game.hover = 2;
+    sparkle(game, 2, 'water');
+    sparkle(game, 5, 'plant');
+    settle(game);
+    return scene;
+  }
+
+  if (scene === 'evening') {
+    world.inv.coins = 420;
+    const plan = [
+      'dewgrain',
+      'cloudberry',
+      'emberbell',
+      'sunspice',
+      'dewgrain',
+      'cloudberry',
+      'goldroot',
+      'moongourd',
+      'frostleaf',
+      'rainpetal',
+      'sunspice',
+      'emberbell',
+    ];
+    for (let i = 0; i < plan.length; i++) {
+      sow(world, i, plan[i]);
+      soak(world, i);
+    }
+    for (let day = 0; day < 10; day++) {
+      tend(world);
+      soakAll(world);
+      advanceDay(world);
+    }
+    for (const plot of world.plots) {
+      if (plot.crop && plot.crop.progress >= 1) useTool(world, plot.i, TOOL_HAND);
+    }
+    sellHarvest(world);
+    for (let i = 0; i < 4; i++) {
+      sow(world, i, i % 2 === 0 ? 'dewgrain' : 'cloudberry');
+      soak(world, i);
+    }
+    soakAll(world);
+    advanceDay(world);
+    world.can = 2;
+    setTool(world, TOOL_WATER);
+    game.sceneTime = 0.92;
+    game.hover = 6;
+    world.hint = 'Dusk settles. The basket is sold and four new seeds are in the ground.';
+    burst(game.parts, SPOTS.sell.x, SPOTS.sell.y, 'sell');
+    settle(game);
+    return scene;
+  }
+
+  // 'grow' (and any unknown scene): a thriving mid-season garden.
+  world.inv.coins = 320;
+  const plan = [
+    'dewgrain',
+    'cloudberry',
+    'dewgrain',
+    'cloudberry',
+    'emberbell',
+    'sunspice',
+    'goldroot',
+    'moongourd',
+    'frostleaf',
+    'rainpetal',
+    'dewgrain',
+    'cloudberry',
+    'emberbell',
+    'goldroot',
+  ];
+  for (let i = 0; i < plan.length; i++) {
+    sow(world, i, plan[i]);
+    soak(world, i);
+  }
+  for (let day = 0; day < 6; day++) {
+    tend(world);
+    soakAll(world);
+    advanceDay(world);
+  }
+  setTool(world, TOOL_HAND);
+  game.sceneTime = 0.48;
+  game.hover = 0;
+  world.hint = 'Six days on: the first blooms are ready. The hand (4) fills the basket.';
+  sparkle(game, 0, 'harvest');
+  sparkle(game, 3, 'harvest');
+  settle(game);
+  return scene;
 }

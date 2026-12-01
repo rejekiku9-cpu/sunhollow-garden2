@@ -1,53 +1,72 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// input.js — keyboard and pointer plumbing for the canvas.
+// Normalizes key names, scales pointer coordinates into the 1280x720 canvas space,
+// and hands raw events to main.js. No game rules live here.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+import { WIDTH, HEIGHT } from './config.js';
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+export function canvasPoint(canvas, event) {
+  const rect = canvas.getBoundingClientRect();
+  const w = rect.width || WIDTH;
+  const h = rect.height || HEIGHT;
+  return {
+    x: ((event.clientX - rect.left) / w) * WIDTH,
+    y: ((event.clientY - rect.top) / h) * HEIGHT,
+  };
+}
 
-export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
+const PREVENT = new Set([' ', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 
-  window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
+export function createInput(canvas, handlers = {}) {
+  const pointer = { x: -1, y: -1, inside: false };
+  const keys = new Set();
+
+  const keyHandler = (event) => {
+    const key = event.key;
+    if (PREVENT.has(key)) event.preventDefault();
+    if (!event.repeat) keys.add(key);
+    if (handlers.onKey) handlers.onKey(key, event);
+  };
+  const keyUpHandler = (event) => {
+    keys.delete(event.key);
+  };
+
+  const moveHandler = (event) => {
+    const p = canvasPoint(canvas, event);
+    pointer.x = p.x;
+    pointer.y = p.y;
+    pointer.inside = true;
+    if (handlers.onMove) handlers.onMove(p.x, p.y);
+  };
+  const leaveHandler = () => {
+    pointer.inside = false;
+  };
+  const downHandler = (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
     event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
-  });
+    const p = canvasPoint(canvas, event);
+    pointer.x = p.x;
+    pointer.y = p.y;
+    if (handlers.onClick) handlers.onClick(p.x, p.y);
+  };
+  const menuHandler = (event) => event.preventDefault();
+
+  window.addEventListener('keydown', keyHandler);
+  window.addEventListener('keyup', keyUpHandler);
+  canvas.addEventListener('pointermove', moveHandler);
+  canvas.addEventListener('pointerleave', leaveHandler);
+  canvas.addEventListener('pointerdown', downHandler);
+  canvas.addEventListener('contextmenu', menuHandler);
 
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    pointer,
+    keys,
+    destroy() {
+      window.removeEventListener('keydown', keyHandler);
+      window.removeEventListener('keyup', keyUpHandler);
+      canvas.removeEventListener('pointermove', moveHandler);
+      canvas.removeEventListener('pointerleave', leaveHandler);
+      canvas.removeEventListener('pointerdown', downHandler);
+      canvas.removeEventListener('contextmenu', menuHandler);
     },
   };
 }

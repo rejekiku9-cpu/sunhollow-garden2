@@ -1,134 +1,263 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// main.js — boots the game, runs a fixed-step loop, resolves clicks through the tool
+// in hand, and stages the ?shot= scenes for screenshots. The browser entry point.
+
+import {
+  WIDTH,
+  HEIGHT,
+  TOOLS,
+  plotIndexAt,
+  plotCenter,
+} from './config.js';
+import { CROPS } from './crops.js';
+import {
+  createWorld,
+  useTool,
+  advanceDay,
+  buySeeds,
+  sellHarvest,
+  refillCan,
+  cycleSeed,
+  selectedCrop,
+  setTool,
+} from './world.js';
+import { createParticles, burst, updateParticles } from './particles.js';
+import { createAudio } from './audio.js';
+import { createInput } from './input.js';
+import { drawScene } from './render.js';
+import { drawHud, hitTest, SPOTS } from './hud.js';
+import { saveGame, loadGame } from './save.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+const SHOT_SCENES = new Set(['start', 'plant', 'grow', 'evening']);
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+function createGame(world) {
+  return {
+    world,
+    parts: createParticles(),
+    audio: createAudio(),
+    pointer: { x: -1, y: -1 },
+    hover: -1,
+    titleAlpha: 1,
+    started: false,
+    time: 0,
+    sceneTime: 0.42,
+    shot: null,
+  };
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function drawGame(ctx, game) {
+  ctx.clearRect(0, 0, WIDTH, HEIGHT);
+  drawScene(ctx, game, game.time);
+  drawHud(ctx, game, game.time);
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function update(game, dt) {
+  game.time += dt;
+  if (game.started && game.titleAlpha > 0) {
+    game.titleAlpha = Math.max(0, game.titleAlpha - dt * 1.8);
   }
-  requestAnimationFrame(paint);
+  updateParticles(game.parts, dt);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+// ---------------------------------------------------------------- actions
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+function bedAction(game, index) {
+  const world = game.world;
+  const result = useTool(world, index);
+  if (result.ok) {
+    game.audio.play(result.action);
+    const kind =
+      result.action === 'till' || result.action === 'weed'
+        ? 'till'
+        : result.action === 'plant'
+          ? 'plant'
+          : result.action === 'water'
+            ? 'water'
+            : result.action === 'harvest'
+              ? 'harvest'
+              : 'plant';
+    const spot = plotCenter(index);
+    burst(game.parts, spot.x, spot.y, kind);
+  } else {
+    game.audio.play('error');
   }
+  saveGame(world);
+  return result;
+}
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
+function rest(game) {
+  const result = advanceDay(game.world);
+  game.audio.play('sleep');
+  saveGame(game.world);
+  return result;
+}
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+function perform(game, hit) {
+  const world = game.world;
+  let result = null;
+  switch (hit.type) {
+    case 'buy':
+      result = buySeeds(world, CROPS[hit.index].id);
+      game.audio.play(result.ok ? 'buy' : 'error');
+      if (result.ok) burst(game.parts, 110, 290, 'buy');
+      break;
+    case 'select':
+      world.selected = hit.index;
+      world.hint = `${CROPS[hit.index].name} seed selected.`;
+      game.audio.play('click');
+      break;
+    case 'sell':
+      result = sellHarvest(world);
+      game.audio.play(result.ok ? 'sell' : 'error');
+      if (result.ok) burst(game.parts, SPOTS.sell.x, SPOTS.sell.y, 'sell');
+      break;
+    case 'well':
+      result = refillCan(world);
+      game.audio.play(result.ok ? 'water' : 'error');
+      if (result.ok) burst(game.parts, SPOTS.well.x, SPOTS.well.y, 'water');
+      break;
+    case 'sleep':
+      rest(game);
+      break;
+    case 'tool':
+      world.tool = (world.tool + 1) % TOOLS.length;
+      world.hint = TOOLS[world.tool].blurb;
+      game.audio.play('click');
+      break;
+    default:
       return;
+  }
+  saveGame(world);
+  return result;
+}
+
+function handleClick(game, x, y) {
+  game.audio.unlock();
+  if (!game.started) {
+    game.started = true;
+    game.audio.play('click');
+    return;
+  }
+  const hit = hitTest(x, y);
+  if (hit) {
+    perform(game, hit);
+    return;
+  }
+  const index = plotIndexAt(x, y);
+  if (index >= 0) bedAction(game, index);
+}
+
+function handleKey(game, key) {
+  game.audio.unlock();
+  if (!game.started) {
+    if (key === 'Enter' || key === ' ') {
+      game.started = true;
+      game.audio.play('click');
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    return;
+  }
+  const world = game.world;
+  if (key >= '1' && key <= '4') {
+    setTool(world, Number(key) - 1);
+    world.hint = TOOLS[world.tool].blurb;
+    game.audio.play('click');
+    saveGame(world);
+    return;
+  }
+  const k = key.toLowerCase();
+  if (k === 'q' || k === 'e') {
+    cycleSeed(world, k === 'q' ? -1 : 1);
+    world.hint = `${selectedCrop(world).name} seed selected.`;
+    game.audio.play('click');
+    saveGame(world);
+    return;
+  }
+  if (k === 's') {
+    perform(game, { type: 'sell' });
+    return;
+  }
+  if (k === 't' || key === 'Enter') {
+    rest(game);
+    return;
+  }
+  if (k === 'r') {
+    perform(game, { type: 'well' });
+    return;
+  }
+  if (k === 'm') {
+    const muted = game.audio.toggleMute();
+    world.hint = muted ? 'Sound muted.' : 'Sound on.';
+    saveGame(world);
+  }
+}
+
+// ---------------------------------------------------------------- boot
+
+function bootShot(ctx, shot, seed) {
+  const scene = SHOT_SCENES.has(shot) ? shot : 'grow';
+  const world = createWorld(seed);
+  const game = createGame(world);
+  game.shot = scene;
+  stageShot(game, world, scene, seed);
+  game.titleAlpha = scene === 'start' ? 1 : 0;
+  game.started = scene !== 'start';
+  // Hidden tabs never fire requestAnimationFrame, so shot mode paints on a timer.
+  drawGame(ctx, game);
+  setTimeout(() => {
+    drawGame(ctx, game);
+    window.__shotReady = true;
+  }, 60);
+}
+
+export function boot() {
+  const canvas = document.getElementById('game');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  const seed = Number(params.get('seed')) || 1;
+  if (shot) {
+    bootShot(ctx, shot, seed);
+    return;
   }
 
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
+  const saved = loadGame();
+  const game = createGame(saved || createWorld(seed));
+  if (saved) {
+    game.started = true;
+    game.titleAlpha = 0;
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
+  createInput(canvas, {
+    onKey: (key) => handleKey(game, key),
+    onClick: (x, y) => handleClick(game, x, y),
+    onMove: (x, y) => {
+      game.pointer.x = x;
+      game.pointer.y = y;
+      game.hover = plotIndexAt(x, y);
+    },
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  let last = performance.now();
+  let accumulator = 0;
+  const step = 1 / 60;
+  function frame(now) {
+    const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
+    accumulator += dt;
+    let guard = 0;
+    while (accumulator >= step && guard < 6) {
+      update(game, step);
+      accumulator -= step;
+      guard++;
+    }
+    if (guard === 6) accumulator = 0;
+    drawGame(ctx, game);
+    requestAnimationFrame(frame);
+  }
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+boot();

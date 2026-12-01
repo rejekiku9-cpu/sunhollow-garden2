@@ -1,61 +1,105 @@
-// Every tuning number and colour in one place. The playfield is a fixed 1280x720 logical area;
-// the renderer scales it to the window, so no rule below depends on the screen size.
+// config.js — fixed layout, palette and tuning constants for Sunhollow Garden.
+// Everything here is data: other modules read it, none of them change it.
 
-export const FIELD = { width: 1280, height: 720, groundY: 664 };
+export const WIDTH = 1280;
+export const HEIGHT = 720;
 
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
-export const STEP = 1 / 60;
+// The seven-by-four bed grid, in canonical canvas pixels.
+export const COLS = 7;
+export const ROWS = 4;
+export const PLOT_COUNT = COLS * ROWS;
+export const TILE = 132;
+export const GRID = { x: 218, y: 148, w: COLS * TILE, h: ROWS * TILE };
+export const PLOT_INSET = 5;
 
-export const PLAYER = {
-  width: 72,
-  height: 24,
-  speed: 560,
-  invulnerable: 1.5,
+// Chrome around the beds.
+export const TOP = { x: 14, y: 12, w: 1252, h: 70 };
+export const HINT = { x: 24, y: 88, w: 1232, h: 28 };
+export const LEFT = { x: 14, y: 124, w: 192, h: 582 };
+export const RIGHT = { x: 1150, y: 124, w: 116, h: 582 };
+
+// Tool ids, in the order the number keys pick them.
+export const TOOL_HOE = 0;
+export const TOOL_SEED = 1;
+export const TOOL_WATER = 2;
+export const TOOL_HAND = 3;
+
+export const TOOLS = [
+  { id: TOOL_HOE, name: 'Hoe', key: '1', verb: 'till', blurb: 'Break grass into a bed, or clear weeds.' },
+  { id: TOOL_SEED, name: 'Seeds', key: '2', verb: 'sow', blurb: 'Sow the selected seed in a tilled bed.' },
+  { id: TOOL_WATER, name: 'Watering Can', key: '3', verb: 'water', blurb: 'Soak a bed; the can holds four charges.' },
+  { id: TOOL_HAND, name: 'Hand', key: '4', verb: 'harvest', blurb: 'Pick a crop once it has bloomed.' },
+];
+
+// A warm, low-sun palette: parchment panels on dark green dusk.
+export const COLORS = {
+  ink: '#2c2117',
+  inkSoft: '#66513a',
+  inkFaint: '#8a7658',
+  parchment: '#f3e5c9',
+  parchmentWarm: '#ecd8b2',
+  parchmentDeep: '#e0c99e',
+  wood: '#4a3322',
+  woodLight: '#6d4b30',
+  board: '#3b2a1d',
+  boardDark: '#2a1d14',
+  soil: '#6b4a31',
+  soilDark: '#543823',
+  soilWet: '#4a3429',
+  grass: '#597944',
+  grassLight: '#719457',
+  green: '#5d8a4a',
+  greenDark: '#33502f',
+  gold: '#e8b34a',
+  goldDeep: '#a9731f',
+  goldPale: '#f7df9a',
+  water: '#6fb6d8',
+  waterDeep: '#3f87ab',
+  danger: '#c25a45',
+  night: '#141c18',
 };
 
-export const LIVES = 3;
+export const DAYS_PER_SEASON = 16;
+export const START_COINS = 34;
+export const CAN_MAX = 4;
+export const MOISTURE_MAX = 100;
+export const MAX_PROGRESS = 1.35;
+export const LOG_MAX = 9;
 
-export const BLOCK = {
-  minWidth: 40,
-  maxWidth: 110,
-  height: 36,
-  speed: 240,
-  speedPerLevel: 30,
-  speedJitter: 90,
-  interval: 0.55,
-  intervalScale: 0.88,
-  minInterval: 0.14,
-  dodgePoints: 1,
-};
+export const SAVE_KEY = 'sunhollow-garden:v1';
+export const SAVE_VERSION = 1;
 
-export const COIN = {
-  size: 24,
-  speed: 190,
-  speedPerLevel: 14,
-  interval: 1.4,
-  intervalJitter: 0.8,
-  points: 10,
-};
+// Geometry helpers shared by input, render and the hud.
+export function plotXY(index) {
+  return {
+    x: GRID.x + (index % COLS) * TILE,
+    y: GRID.y + Math.floor(index / COLS) * TILE,
+  };
+}
 
-/** Seconds of play per level, and the last level: speeds and spawn rates stop growing there. */
-export const LEVEL = { seconds: 12, max: 12 };
+export function plotRect(index) {
+  const { x, y } = plotXY(index);
+  return { x: x + PLOT_INSET, y: y + PLOT_INSET, w: TILE - PLOT_INSET * 2, h: TILE - PLOT_INSET * 2 };
+}
 
-/** How many falling things can exist at once; the pool is allocated once, at boot. */
-export const POOL_SIZE = 64;
+export function plotCenter(index) {
+  const r = plotRect(index);
+  return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+}
 
-export const PALETTE = {
-  backdrop: '#11141b',
-  sky: '#1b1f2a',
-  ground: '#2a3040',
-  player: '#4fc3f7',
-  block: '#e5534b',
-  coin: '#f2c94c',
-  panel: '#252b38',
-  text: '#eef1f5',
-  muted: '#8b93a3',
-};
+// The bed under a canvas point, or -1.
+export function plotIndexAt(x, y) {
+  if (x < GRID.x || y < GRID.y || x >= GRID.x + GRID.w || y >= GRID.y + GRID.h) return -1;
+  const col = Math.floor((x - GRID.x) / TILE);
+  const row = Math.floor((y - GRID.y) / TILE);
+  if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return -1;
+  return row * COLS + col;
+}
 
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+export function pointIn(rect, x, y) {
+  return x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h;
+}
 
-/** Where the best score is kept between visits (this browser only). */
-export const BEST_KEY = 'block-dodger.best';
+export function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
